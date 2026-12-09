@@ -5,7 +5,7 @@
 | Mục | Ghi nhận |
 |---|---|
 | Mode và model thực dùng | _(điền)_ |
-| Lý do chọn ngưỡng trước val | _(điền)_ |
+| Lý do chọn ngưỡng trước val | Chốt các ngưỡng chuẩn trước khi thấy kết quả val: `min_net_gain = 4` (tương ứng cải thiện ròng ≥ +10 pp trên 40 cặp) để đảm bảo mức tăng đủ rõ; `max_broken = 2` giới hạn số bài hồi quy tránh tăng ròng che khuất lỗi mới; `max_protected_broken = 0` và `max_critical = 0` bảo vệ tuyệt đối nhóm bài quan trọng và ngăn lỗi hạ tầng/timeout; `max_token_increase_pct = 20` ngăn nhồi ngữ cảnh quá mức; `require_significance = false` với `alpha = 0,10` vẫn ghi nhận McNemar exact p và CI 90 % nhưng phù hợp cỡ mẫu nhỏ `n = 40`; `smoke_required = 3` đảm bảo bản phát hành/khôi phục vượt 3/3 smoke test. |
 | Có dùng ứng viên mẫu hoặc sửa tay không | _(điền)_ |
 
 ## Bảng từ bằng chứng
