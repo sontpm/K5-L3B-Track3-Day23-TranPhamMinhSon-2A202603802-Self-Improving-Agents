@@ -1,11 +1,72 @@
+import math
+
 # Cho sẵn: TraceRow.from_dict (harness/contracts.py) kiểm schema, kiểu và token
 # của một dòng trace. paired_bootstrap_ci (harness/stats.py) cố định cách lấy mẫu.
-from harness.contracts import TraceRow
+from harness.contracts import TraceRow, is_hash
 from harness.stats import paired_bootstrap_ci
 
 
 class EvidenceError(ValueError):
     pass
+
+
+def _parse_branch(rows: list[dict], expected_version: str, expected_config_hash: str, lock: dict) -> dict[str, TraceRow]:
+    if not isinstance(rows, list):
+        raise EvidenceError("Trace phải là danh sách")
+    tasks = lock["tasks"]
+    if len(rows) != len(tasks):
+        raise EvidenceError("Số dòng trace không khớp số tác vụ đã khóa")
+
+    parsed: dict[str, TraceRow] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            raise EvidenceError("Mỗi dòng trace phải là JSON object")
+        try:
+            trace = TraceRow.from_dict(row)
+        except (TypeError, ValueError, KeyError) as exc:
+            raise EvidenceError(f"Dòng trace không hợp lệ: {exc}") from exc
+
+        if type(trace.pair_order) is not int or trace.pair_order < 0:
+            raise EvidenceError("pair_order phải là số nguyên không âm")
+        if trace.task_id in parsed:
+            raise EvidenceError(f"Trùng task_id trong trace: {trace.task_id}")
+        if trace.task_id not in tasks:
+            raise EvidenceError(f"task_id ngoài khóa: {trace.task_id}")
+        if trace.split != "val":
+            raise EvidenceError(f"Sai split: {trace.split}")
+        if trace.version != expected_version:
+            raise EvidenceError(f"Sai version {trace.version}, cần {expected_version}")
+        if trace.config_hash != expected_config_hash:
+            raise EvidenceError("config_hash không khớp khóa")
+        if trace.evaluator_hash != lock["evaluator_hash"]:
+            raise EvidenceError("evaluator_hash không khớp khóa")
+        if trace.budget_hash != lock["budget_hash"]:
+            raise EvidenceError("budget_hash không khớp khóa")
+        if trace.lock_hash != lock["lock_hash"]:
+            raise EvidenceError("lock_hash không khớp khóa")
+
+        meta = tasks[trace.task_id]
+        if trace.task_hash != meta["sha256"]:
+            raise EvidenceError(f"task_hash không khớp cho {trace.task_id}")
+        if trace.family != meta["family"]:
+            raise EvidenceError(f"family không khớp cho {trace.task_id}")
+        if trace.protected is not meta["protected"]:
+            raise EvidenceError(f"protected không khớp cho {trace.task_id}")
+
+        call_ids = trace.usage.get("call_ids")
+        if (
+            not isinstance(call_ids, list)
+            or not 1 <= len(call_ids) <= 3
+            or any(not isinstance(cid, str) or not cid.strip() for cid in call_ids)
+            or len(set(call_ids)) != len(call_ids)
+        ):
+            raise EvidenceError(f"usage.call_ids không hợp lệ ở {trace.task_id}")
+
+        parsed[trace.task_id] = trace
+
+    if set(parsed) != set(tasks):
+        raise EvidenceError("Tập task_id không khớp danh sách đã khóa")
+    return parsed
 
 
 def check_integrity(base: list[dict], cand: list[dict], lock: dict) -> None:
@@ -29,7 +90,31 @@ def check_integrity(base: list[dict], cand: list[dict], lock: dict) -> None:
 
     Xem docs/GUIDE.md § CP4, docs/CONTRACTS.md § Bằng chứng gate.
     """
-    raise NotImplementedError("TODO T4: check_integrity")
+    if not isinstance(lock, dict):
+        raise EvidenceError("Lock phải là dict")
+    tasks = lock.get("tasks")
+    if not isinstance(tasks, dict) or not tasks:
+        raise EvidenceError("Lock thiếu danh sách tác vụ")
+    for hkey in ("lock_hash", "base_hash", "cand_hash", "evaluator_hash", "budget_hash"):
+        if not is_hash(lock.get(hkey)):
+            raise EvidenceError(f"Lock thiếu hash hợp lệ: {hkey}")
+
+    base_map = _parse_branch(base, "v0", lock["base_hash"], lock)
+    cand_map = _parse_branch(cand, "v1", lock["cand_hash"], lock)
+
+    all_traces = list(base_map.values()) + list(cand_map.values())
+    first = all_traces[0]
+    if not isinstance(first.run_id, str) or not first.run_id.strip():
+        raise EvidenceError("Thiếu run_id hợp lệ")
+    ref_sig = (first.mode, first.model, first.seed, first.run_id)
+    for trace in all_traces[1:]:
+        if (trace.mode, trace.model, trace.seed, trace.run_id) != ref_sig:
+            raise EvidenceError("Hai nhánh không cùng mode, model, seed hoặc run_id")
+
+    for i, tid in enumerate(sorted(tasks)):
+        exp_base, exp_cand = (2 * i, 2 * i + 1) if i % 2 == 0 else (2 * i + 1, 2 * i)
+        if base_map[tid].pair_order != exp_base or cand_map[tid].pair_order != exp_cand:
+            raise EvidenceError(f"Sai pair_order tại tác vụ {tid}")
 
 
 def paired_table(base, cand, protected: set[str]) -> dict:
@@ -42,7 +127,38 @@ def paired_table(base, cand, protected: set[str]) -> dict:
 
     Xem docs/STATS.md § Bảng ghép cặp.
     """
-    raise NotImplementedError("TODO T4: paired_table")
+    base_map = {row["task_id"]: row for row in base}
+    cand_map = {row["task_id"]: row for row in cand}
+    n11 = b = c = n00 = c_protected = 0
+    flips: list[dict] = []
+
+    for tid in sorted(base_map):
+        row0 = base_map[tid]
+        row1 = cand_map[tid]
+        p0 = bool(row0["passed"])
+        p1 = bool(row1["passed"])
+        is_prot = tid in protected
+        if p0 and p1:
+            n11 += 1
+        elif (not p0) and p1:
+            b += 1
+            flips.append({"task_id": tid, "family": row0["family"], "direction": "b", "protected": is_prot})
+        elif p0 and (not p1):
+            c += 1
+            if is_prot:
+                c_protected += 1
+            flips.append({"task_id": tid, "family": row0["family"], "direction": "c", "protected": is_prot})
+        else:
+            n00 += 1
+
+    return {
+        "n11": n11,
+        "b": b,
+        "c": c,
+        "n00": n00,
+        "c_protected": c_protected,
+        "flips": flips,
+    }
 
 
 def mcnemar_exact(b: int, c: int) -> float:
@@ -53,7 +169,16 @@ def mcnemar_exact(b: int, c: int) -> float:
 
     Xem docs/STATS.md § McNemar exact.
     """
-    raise NotImplementedError("TODO T4: mcnemar_exact")
+    if type(b) is not int or type(c) is not int or b < 0 or c < 0:
+        raise ValueError("b và c phải là số nguyên không âm")
+    m = b + c
+    if m == 0:
+        return 1.0
+    k = min(b, c)
+    tail = sum(math.comb(m, i) for i in range(k + 1))
+    if m <= 1000:
+        return min(1.0, (2 * tail) / (1 << m))
+    return min(1.0, 2.0 * math.exp(math.log(tail) - m * math.log(2.0)))
 
 
 def decide(stats: dict, prereg: dict) -> tuple[str, list[str]]:
@@ -67,4 +192,25 @@ def decide(stats: dict, prereg: dict) -> tuple[str, list[str]]:
 
     Xem docs/BENCHMARK.md § Ngưỡng, docs/CONTRACTS.md § Bằng chứng gate.
     """
-    raise NotImplementedError("TODO T4: decide")
+    reasons: list[str] = []
+    net_gain = stats["b"] - stats["c"]
+    if net_gain < prereg["min_net_gain"]:
+        reasons.append(f"Mức tăng ròng b - c = {net_gain} nhỏ hơn ngưỡng {prereg['min_net_gain']}")
+    if stats["c"] > prereg["max_broken"]:
+        reasons.append(f"Số bài hồi quy c = {stats['c']} vượt ngưỡng {prereg['max_broken']}")
+    if stats["c_protected"] > prereg["max_protected_broken"]:
+        reasons.append(
+            f"Số bài protected hồi quy c_protected = {stats['c_protected']} vượt ngưỡng {prereg['max_protected_broken']}"
+        )
+    if stats["critical"] > prereg["max_critical"]:
+        reasons.append(f"Số lỗi nghiêm trọng critical = {stats['critical']} vượt ngưỡng {prereg['max_critical']}")
+    if stats["token_increase_pct"] > prereg["max_token_increase_pct"]:
+        reasons.append(
+            f"Mức tăng token {stats['token_increase_pct']:.2f}% vượt ngưỡng {prereg['max_token_increase_pct']}%"
+        )
+    if prereg.get("require_significance") and stats["p_value"] > prereg["alpha"]:
+        reasons.append(f"Giá trị p = {stats['p_value']:.4f} vượt ngưỡng alpha = {prereg['alpha']}")
+
+    if reasons:
+        return ("REJECT", reasons)
+    return ("ACCEPT", ["Đạt mọi ngưỡng đã khóa"])

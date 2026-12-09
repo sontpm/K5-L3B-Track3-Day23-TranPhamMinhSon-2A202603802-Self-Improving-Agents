@@ -1,4 +1,6 @@
+import json
 from dataclasses import dataclass
+from pathlib import Path
 
 
 class SplitError(ValueError):
@@ -23,7 +25,37 @@ def load_dev_trace(path: str) -> list[dict]:
 
     Xem docs/GUIDE.md § CP1, docs/CONTRACTS.md § Tác vụ và trace.
     """
-    raise NotImplementedError("TODO T1: load_dev_trace")
+    text = Path(path).read_text(encoding="utf-8")
+    rows: list[dict] = []
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        obj = json.loads(line)
+        if not isinstance(obj, dict):
+            raise ValueError("Mỗi dòng trace phải là JSON object")
+        if obj.get("split") != "dev":
+            raise SplitError("Chỉ chấp nhận trace thuộc tập dev")
+        rows.append(obj)
+    return rows
+
+
+def _first_failed_tag(row: dict) -> str | None:
+    """Return the first non-empty string tag from row or its test_result events."""
+    tags = row.get("failed_tags")
+    if isinstance(tags, list):
+        for tag in tags:
+            if isinstance(tag, str) and tag.strip():
+                return tag.strip()
+    events = row.get("events")
+    if isinstance(events, list):
+        for ev in events:
+            if isinstance(ev, dict) and ev.get("type") == "test_result":
+                ev_tags = ev.get("failed_tags")
+                if isinstance(ev_tags, list):
+                    for tag in ev_tags:
+                        if isinstance(tag, str) and tag.strip():
+                            return tag.strip()
+    return None
 
 
 def cluster_failures(rows: list[dict], min_size: int = 3) -> list[Cluster]:
@@ -38,4 +70,46 @@ def cluster_failures(rows: list[dict], min_size: int = 3) -> list[Cluster]:
 
     Xem docs/GUIDE.md § CP1, docs/CONTRACTS.md § Hàm học viên.
     """
-    raise NotImplementedError("TODO T1: cluster_failures")
+    if type(min_size) is not int or min_size < 1:
+        raise ValueError("min_size phải là số nguyên >= 1")
+    for row in rows:
+        if not isinstance(row, dict) or row.get("split") != "dev":
+            raise SplitError("Chỉ chấp nhận trace thuộc tập dev")
+
+    grouped: dict[str, dict[str, dict]] = {}
+    for row in rows:
+        if row.get("passed"):
+            continue
+        family = row.get("family")
+        task_id = row.get("task_id")
+        if not isinstance(family, str) or not family.strip():
+            continue
+        if not isinstance(task_id, str) or not task_id.strip():
+            continue
+        tag = _first_failed_tag(row)
+        if not tag:
+            continue
+        key = f"{family.strip()}:{tag}"
+        bucket = grouped.setdefault(key, {})
+        if task_id not in bucket:
+            bucket[task_id] = row
+
+    clusters: list[Cluster] = []
+    for key, by_task in grouped.items():
+        task_ids = sorted(by_task.keys())
+        if len(task_ids) < min_size:
+            continue
+        evidence: list[dict] = []
+        for tid in task_ids:
+            events = by_task[tid].get("events")
+            if not isinstance(events, list):
+                continue
+            for ev in events:
+                if isinstance(ev, dict) and ev.get("type") == "test_result":
+                    evidence.append({"task_id": tid, "split": "dev", "event": ev})
+        if len(evidence) < 2:
+            continue
+        clusters.append(Cluster(key=key, task_ids=task_ids, evidence=evidence, hypothesis="", split="dev"))
+
+    clusters.sort(key=lambda c: (-len(c.task_ids), c.key))
+    return clusters

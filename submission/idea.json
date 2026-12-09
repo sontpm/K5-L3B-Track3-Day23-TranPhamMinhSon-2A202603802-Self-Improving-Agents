@@ -1,0 +1,12 @@
+{
+  "target_cluster": "chunk:edge_empty",
+  "hypothesis": "Prompt v0 chưa nhấn mạnh quy tắc từ chối đầu vào rỗng và kích thước lô không dương khi chia lô (chunk), khiến các tác vụ dev-chunk-50ce085b3a, dev-chunk-5a0b7d48d0 và dev-chunk-f227677edf chỉ giữ lát cắt cuối qua test công khai nhưng trượt evaluator ở edge_empty.",
+  "lesson": "For chunking, keep the final partial batch, and raise ValueError on empty input or nonpositive chunk size.",
+  "evidence_task_ids": [
+    "dev-chunk-50ce085b3a",
+    "dev-chunk-5a0b7d48d0",
+    "dev-chunk-f227677edf"
+  ],
+  "predicted_delta_pp": 12.5,
+  "predicted_token_change_pct": 5.5
+}
